@@ -9,6 +9,7 @@ import { Action, Ctx, On, Start, Command, Update } from 'nestjs-telegraf';
 import { Context } from 'telegraf';
 import { BotService } from './bot.service';
 import { BroadcastService } from './broadcast.service';
+import type { BroadcastContent } from './broadcast.service';
 import { DownloadService } from '../download/download.service';
 import type { MediaInfo } from '../download/download.types';
 import type { SocialPlatform } from '../download/providers/social-media-provider.interface';
@@ -137,7 +138,9 @@ export class BotUpdate implements OnModuleInit, OnModuleDestroy {
     }
 
     this.broadcastComposers.add(ctx.from.id);
-    await ctx.reply('Send the message you want to broadcast to all users:');
+    await ctx.reply(
+      'Send a text message or a single photo (with an optional caption) to broadcast to all users. Send /exit to cancel.',
+    );
   }
 
   @Command('exit')
@@ -443,6 +446,52 @@ export class BotUpdate implements OnModuleInit, OnModuleDestroy {
     await this.submitReportFromDraft(ctx, '');
   }
 
+  @On('photo')
+  async onPhoto(@Ctx() ctx: Context) {
+    const message = ctx.message;
+    if (
+      !ctx.from ||
+      !message ||
+      !('photo' in message) ||
+      !this.botService.isAdmin(ctx.from.id) ||
+      !this.broadcastComposers.has(ctx.from.id)
+    ) {
+      return;
+    }
+
+    if (message.media_group_id) {
+      this.broadcastComposers.delete(ctx.from.id);
+      await ctx.reply(
+        'Photo albums are not supported for broadcasts. Send /broadcast again and choose a single photo.',
+      );
+      return;
+    }
+
+    const photo = message.photo.reduce<
+      (typeof message.photo)[number] | undefined
+    >(
+      (largest, candidate) =>
+        !largest ||
+        candidate.width * candidate.height > largest.width * largest.height
+          ? candidate
+          : largest,
+      undefined,
+    );
+    if (!photo) {
+      await ctx.reply(
+        'Could not read that photo. Try sending it again or /exit.',
+      );
+      return;
+    }
+
+    await this.sendBroadcast(ctx, {
+      kind: 'photo',
+      fileId: photo.file_id,
+      caption: message.caption,
+      captionEntities: message.caption_entities,
+    });
+  }
+
   @On('text')
   async onText(@Ctx() ctx: Context) {
     const message = ctx.message;
@@ -470,8 +519,11 @@ export class BotUpdate implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    if (this.broadcastComposers.has(ctx.from.id)) {
-      await this.sendBroadcast(ctx, text);
+    if (
+      this.botService.isAdmin(ctx.from.id) &&
+      this.broadcastComposers.has(ctx.from.id)
+    ) {
+      await this.sendBroadcast(ctx, { kind: 'text', text });
       return;
     }
 
@@ -1169,7 +1221,10 @@ export class BotUpdate implements OnModuleInit, OnModuleDestroy {
     return message.toLowerCase().includes('failed to get http url content');
   }
 
-  private async sendBroadcast(ctx: Context, text: string): Promise<void> {
+  private async sendBroadcast(
+    ctx: Context,
+    content: BroadcastContent,
+  ): Promise<void> {
     this.broadcastComposers.delete(ctx.from!.id);
 
     try {
@@ -1180,9 +1235,14 @@ export class BotUpdate implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
-      this.broadcastService.sendAll(userIds, text);
+      if (!this.broadcastService.sendAll(userIds, content)) {
+        await ctx.reply(
+          'A broadcast is already running. Wait for it to finish, then send /broadcast again.',
+        );
+        return;
+      }
       this.logger.log(
-        `Broadcast started for ${userIds.length} users: "${text.substring(0, 50)}..."`,
+        `Broadcast started for ${userIds.length} users (${content.kind})`,
       );
       await ctx.reply(
         `📢 Broadcasting to ${userIds.length} users. This may take a moment.`,
